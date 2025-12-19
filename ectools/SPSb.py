@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import numpy as np
 from scipy.optimize import minimize
-from ectools.NWKR import NWKR
+from ectools.NWKR import NWKR, NWKRNoDataError
 from itertools import combinations
 from ectools.utilities import sort_n
 
@@ -24,8 +24,9 @@ def mare_error_vect(pred, groundtruth):
 
 
 def mae_error(pred, groundtruth):
-    return np.nanmean(abs_error_vect(pred, groundtruth))
     """mean average error"""
+    return np.nanmean(abs_error_vect(pred, groundtruth))
+    
 
 
 def mse_error(pred, groundtruth):
@@ -72,7 +73,7 @@ class SPSb():
 
        Arguments:
            trajectories: a list of numpy arrays, one for each indicator used to make a prediction. Each numpy array should be of shape [n_years,n_countries]. They will be used as features by NWKR.
-           y_vel: the values to be used as prediction variable y by NWKR.
+           y_vel: the values to be used as prediction variable y by NWKR. Can be either numpy array or list of numpy arrays (to predict a vector).
            bandwidth: the bandwidth that scale distances in the euclidean space of observations. must be single float or iterable of floats of order 1 (i.e. a vector, for different bandwidths along different dimensions).
 
        Returns:
@@ -82,52 +83,61 @@ class SPSb():
     def __init__(self, trajectories, y_vel, bandwidth=.6):
         self.trajectories = trajectories
         self.y_vel = y_vel
-        assert len(set([x.shape for x in self.trajectories] + [self.y_vel.shape])) == 1
+        if isinstance(y_vel,np.ndarray):
+            self.vector_prediction = False
+        elif isinstance(y_vel,list):
+            self.vector_prediction = True
+        else:
+            raise ValueError('y_vel can only be np.ndarray or list.')
+        y_data_lengths = [x.shape for x in self.y_vel] if self.vector_prediction else [self.y_vel.shape]
+        if not len(set([x.shape for x in self.trajectories] + y_data_lengths)) == 1:
+            raise AssertionError('Arrays in `trajectories` or `y_vel` do not all have the same shape!')
         self.bw = bandwidth
         self.model = NWKR(kernel='norm', bandwidth=self.bw)
         # reshape data from wide to long format
         X = np.vstack([x.flatten() for x in self.trajectories]).T
-        y = self.y_vel.flatten()
+        if self.vector_prediction:
+            y = np.vstack([x.flatten() for x in self.y_vel]).T
+        else:
+            y = self.y_vel.flatten()
         self.model.fit(X, y)
 
-    def predict(self, points):
+    def predict(self, points, kill_zero_dist = False):
         """Predict using the SPSb model.
 
         Arguments:
             points: a list of coordinate vectors, one for each prediction to be made. Each coordinate vector must have the same number of elements as there are dimensions in the SPSb model fitted at initialization.
+            kill_zero_dist: remove the point(s) with zero distance from the data used to do the prediction - useful for when predicting on training data. Disabled by default because it requires a bit more computation.
 
         Returns:
             predictions: SPSb predictions
             std: the expected error of the prediction
+            vec_spread: [only if model predicts a vector] the expected spread of vectors for the prediction
         """
         assert len(set([(len(x.shape)) for x in points])) == 1 and len(points[0].shape) == 1
         # reshape data from long to wide
         X = np.vstack(points).T
-        prediction, std = self.model.predict(X)
+        if self.vector_prediction:
+            prediction, std, vec_spread = self.model.predict(X,kill_zero_dist)
+        else:
+            prediction, std = self.model.predict(X,kill_zero_dist)
         # rescale standard devs
         std = std * np.sqrt(self.model.n)
-        return prediction, std
-
-
-def format_date(start_year_no, dt, year, msg=''):
-    """Helper function for backtest_SPSb()"""
-    return '{}-{}: pred {}-{}{}'.format(
-            *([start_year_no + 0,
-               start_year_no + year + dt - 1,
-               start_year_no + year + dt,
-               start_year_no + year + 2 * dt]),
-            ''.join([' (', msg, ')']) if msg else '')
-
+        if self.vector_prediction:
+            return prediction, std, vec_spread
+        else:
+            return prediction, std
 
 class SPSbResult(SimpleNamespace):
     """
     A class to hold the results of one SPSb computation. The results are accessed as attributes of the object.
 
     Arguments:
-        pred: np.ndarray containing the predictions. Must be of shape [n_years,n_countries].
-        std: np.ndarray containing the standard deviations (expected errors of prediction). Must be of shape [n_years,n_countries].
-        groundtruth: np.ndarray containing the ground truth. Must be of shape [n_years,n_countries].
-        dt: int containing the time interval of the predictions. Used internally.
+        pred: np.ndarray containing the predictions. Must be of shape [n_years,n_countries] or [n_dimensions,n_years,n_countries] if predicting a vector instead of a scalar.
+        groundtruth: np.ndarray containing the ground truth. Must be of shape [n_years,n_countries] or [n_dimensions,n_years,n_countries] if predicting a vector instead of a scalar.
+        std: np.ndarray containing the standard deviations (expected errors of prediction). Must be of shape [n_years,n_countries] or [n_dimensions,n_years,n_countries] if predicting a vector instead of a scalar.
+        vec_spread: np.ndarray containing the vector spread measure (produced by SPSb when predicting a vector quantity). Must be of shape [n_years,n_countries] or [n_dimensions,n_years,n_countries] if predicting a vector instead of a scalar.        
+        train: attribute left to save an SPSbResults object, just a convenience to save train and test results in the same namespace
 
     Returns:
         self: an SPSbResult object.
@@ -137,13 +147,20 @@ class SPSbResult(SimpleNamespace):
         errors: a dict containing the prediction errors. Lazily computed on first access.
         delay_y: ground truth delayed by self.dt years. Lazily computed on first access.
     """
-    def __init__(self, pred, groundtruth, std, dt):
-        super().__init__()
+    def __init__(self, pred=None, groundtruth=None, std=None, vec_spread=None, train=None):
+        super(SPSbResult,self).__init__()
         self.pred = pred
         self.groundtruth = groundtruth
         self.std = std
-        self.dt = dt
-
+        self.vec_spread = vec_spread
+        if self.pred is not None:
+            if self.pred.ndim == 3:
+                self.vector_prediction = True
+            else:
+                self.vector_prediction = False
+        else:
+            self.vector_prediction = False
+        self.train = train
 
     @property
     def errors(self):
@@ -157,109 +174,260 @@ class SPSbResult(SimpleNamespace):
     def _compute_error(self):
         self._errors = dict()
         for e in ['mae', 'mse']:
-            self._errors[e] = error_dict[e](self.pred, self.groundtruth)
+            if self.vector_prediction:
+                # axes of the predicted vectors are on the first axis of pred and groundtruth tensors
+                self._errors[e] = [error_dict[e](p,g) for p,g in zip(self.pred, self.groundtruth)]
+            else:
+                self._errors[e] = error_dict[e](self.pred, self.groundtruth)
+
+class BacktestData():
+    def __init__(self,data:np.ndarray,split:int,start_period:int = None):
+        """Represents an array of data to be used for backtesting, divides it into train and test parts.
+
+        Arguments:
+        data: numpy array where the first dimension represents time.
+        split: where to split between train data and test data
+        start_period: int to indicate where the dataset starts
+        """
+        assert split < data.shape[0]
+        self._data = data
+        self._split = split
+        self.train = data[:split]
+        self.test = data[split:]
+        self.train_len = self.train.shape[0]
+        self.test_len = self.test.shape[0]
+        self.start_period = start_period
 
     @property
-    def delay_y(self):
-        """Lazily computed delayed groundtruth vector"""
-        try:
-            return self._delay_y
-        except AttributeError:
-            self._add_delay_y()
-            return self._delay_y
+    def time_periods(self):
+        if self.start_period is not None:
+            return tuple(range(self.start_period,self.start_period+self._data.shape[0]))
+        else:
+            return tuple(range(self._data.shape[0]))
+    
+    @property
+    def train_periods(self):
+        return self.time_periods[:self.train_len]
 
-    def _add_delay_y(self):
-        self._delay_y = np.vstack([self.groundtruth[:-self.dt]] + [np.zeros(self.groundtruth.shape[1])] * self.dt)
+    @property
+    def test_periods(self):
+        return self.time_periods[self.train_len:]
+    
+
+class BacktestDataTDiff(BacktestData):
+    def __init__(self,data:np.ndarray,split:int,dt:int,diff_fcn = lambda t0, t1: t1-t0, start_period:int = None):
+        """Represents an array of data to be used for backtesting, divides it into train and test parts, computes time differences.
+
+        Arguments:
+        data: numpy array where the first dimension represents time.
+        split: where to split between train data and test data
+        dt: over how many periods of time to compute the time differences
+        dff_fcn: function with signature (t0,t1) that computes time differences
+        start_period: int to indicate where the dataset starts
+        """
+
+        super(BacktestDataTDiff, self).__init__(data,split,start_period)
+        assert data.shape[0] > dt + split
+        assert dt
+        self.dt = dt
+        self._dtm1 = dt-1 # dt minus 1
+        self.diff_fcn = diff_fcn
+        _d = diff_fcn(data[:-dt],data[dt:]) # compute differences
+        self.d_train = _d[:split] # first dimension will be split - dt +1
+        self.d_test = _d[split:] # first dimension will be (data.shape[0] - split) - dt +1
+        self.test = self.test[:-dt] # remove from (non-differentiated) test data subsequent periods which have no ground truth
+        # self.train = self.train[:-dt] # remove from (non-differentiated) train data subsequent periods to avoid information leak in backtesting
+        # self.d_train = self.d_train[:-dt]
+        self.d_train_len = self.d_train.shape[0]
+        self.d_test_len = self.d_test.shape[0]
+
+    def cut_backtest_test_data(self, test_data: np.ndarray):
+        """Data from BacktestData objects with same data and `split` will have a `test` attribute that is `BacktestDataTDiff.d_test_len + dt`, this function removes the last `dt` entries."""
+        return test_data[:-self.dt]
+
+    def cut_backtest_train_data(self, test_data: np.ndarray):
+        """Data from BacktestData objects with same data and `split` will have a `test` attribute that is `BacktestDataTDiff.d_test_len + dt`, this function removes the last `dt-1` entries."""
+        if self._dtm1:
+            return test_data[:-(self._dtm1)]
+        else: # case for dt=1: return whole array
+            return test_data
+
+    # shorthand for the cut_backtest_test_data function
+    cbd_te = cut_backtest_test_data
+    cbd_tr = cut_backtest_train_data
+
+    @property
+    def d_time_periods(self):
+        return self.time_periods[:-self.dt]
+
+    @property
+    def d_train_periods(self):
+        return self.train_periods
+
+    @property
+    def d_test_periods(self):
+        return self.test_periods[:-self.dt]
+
+    @property
+    def d_time_periods_ends(self):
+        return tuple(x+self.dt for x in self.d_time_periods)
+
+    @property
+    def d_train_periods_ends(self):
+        return tuple(x+self.dt for x in self.d_train_periods)
+
+    @property
+    def d_test_periods_ends(self):
+        return tuple(x+self.dt for x in self.d_test_periods)
+
+    @property
+    def d_test_periods_tuples(self):
+        return tuple(zip(self.d_test_periods,self.d_test_periods_ends))
+
+    @property
+    def d_train_periods_tuples(self):
+        return tuple(zip(self.d_train_periods,self.d_train_periods_ends))
+
+def dt_characterisation(Y: BacktestDataTDiff):
+    training_data = '{}-{}'.format(Y.d_train_periods[0],Y.d_train_periods_ends[-1])
+    test_data = '{}-{}'.format(Y.d_test_periods[0],Y.d_test_periods_ends[-1])
+    train_periods = ', '.join('{}-{}'.format(x[0],x[1]) for x in Y.d_train_periods_tuples)
+    test_periods = ', '.join('{}-{}'.format(x[0],x[1]) for x in Y.d_test_periods_tuples)
+    out_str = \
+        'dt == {dt}\n' \
+        'Training data: {training_data}\n' \
+        'Test data: {test_data}\n' \
+        'Training periods: {train_periods}\n' \
+        'Test periods: {test_periods}\n' \
+        .format(dt=Y.dt,training_data=training_data,test_data=test_data,train_periods=train_periods,test_periods=test_periods) 
+    return out_str
+
+# class BacktestValidationDataTDiff(BacktestDataTDiff):
+#     """Represents an array of data to be used for backtesting, divides it into train and test parts, computes time differences.
+
+#         Arguments:
+#         data: numpy array where the first dimension represents time.
+#         split: where to split between train data and test data
+#         dt: over how many periods of time to compute the time differences
+#         dff_fcn: function with signature (t0,t1) that computes time differences
+#         start_period: int to indicate where the dataset starts
+#         val_split: where to split between train and validation data
+#         """
+#         def __init__(self,data:np.ndarray,split:int,dt:int,diff_fcn = lambda t0, t1: t1-t0, start_period:int = None):
+#             super(BacktestValidationDataTDiff, self).__init__(data,split,dt,diff_fcn,start_period)
+
+        
+
+def dt_predictor_iterator(trajectories: [np.ndarray], y:np.ndarray, dt:int, diff_fcn = lambda t0, t1: t1-t0, start_period:int = None, min_train_len: int = 1):
+    """[rewrite] Yields splitted backtest data so that you can backtest the model at a given dt by re-tuning the bandwidth for each year and only making predictions for that year
+    first element in the iterator will contain the most test data, last element the least test data."""
+    for K,split in enumerate(reversed(range(y.shape[0]-dt))):
+        if split < min_train_len:
+            break
+        cut = None if not K else -K
+        slicer = slice(None,cut)
+        X = [BacktestData(data=t[slicer],split=split,start_period=start_period) for t in trajectories]
+        Y = BacktestDataTDiff(data=y[slicer],split=split,dt=dt,diff_fcn=diff_fcn,start_period=start_period)
+        # if you need this to backtest, you need to make sure that you remove the overlap between training data and test data differences
+        # this will break when the test data minus the overlap leaves no data at all.
+        if not Y.cbd_te(X[0].train).shape[0]:
+            break
+        yield X,Y
 
 
-def backtest_SPSb(trajectories, y, bw, dt=5, kill_years=1, yearmax=None, start_year_no=None, skip_no_groundtruth=False):
-    """This function backtests SPSb.
-
-       Arguments:
-           trajectories: A list of numpy arrays, one for each indicator used to make a prediction. Each numpy array should be of shape [n_years,n_countries]. They will be used as features by NWKR. The trajectories and velocities must be all available observations, the function splits data automatically to do the backtests.
-           bw: The bandwidth for the NWKR. must be single float or iterable of floats of order 1 (i.e. a vector, for different bandwidths along different dimensions).
-           dt: The time interval between predictions. Should be the same dt used to compute velocities.
-           kill_years: The number of initial years to be removed from the backtesting (because using too little data results in poor predictions).
-           start_year_no: Should be the year where your dataset begins. if not None, this will generate a list that describes the time intervals for predictions.
-           no_groundtruth_pred: whether to make a prediction on years where there is no groundtruth to compare with.
-
-       Returns:
-           result: A namespace containing 4 attributes:
-               pred - The out-of-sample predictions. Will contain NaNs where the prediction has not been made.
-               std - The out-of-sample uncertainty around the prediction
-               groundtruth - The actual values measured, useful to compute error
-               dates - Time interval of predictions. A list that, for each row in the predictions array, specifies which years have been used to predict which interval in the format {start_year_used_data}-{end_year_used_data}: {start_year_prediction_time}-{end_year_prediction_time}
-       """
-    assert trajectories[0].shape[0] > kill_years >= 1
-    if yearmax is not None:
-        assert 0 < yearmax < trajectories[0].shape[0]
+def backtest_SPSb(trajectories: [BacktestDataTDiff], y: [BacktestDataTDiff], bw: [float], compute_train: False):
+    """
+    if compute_train is True, then 
+    """
+    # TODO -- refactor all these if thens into something readable
+    if isinstance(y,BacktestDataTDiff):
+        y_values = y.d_train
+    elif isinstance(y,list):
+        y_values = [yaxis.train for yaxis in y]
     else:
-        yearmax = trajectories[0].shape[0]
-    # decide whether to print the date list
-    if start_year_no is not None:
-        print_years = True
-    else:
-        print_years = False
-    # nan filler for the skipped predictions
-    filler = np.empty(trajectories[0].shape[1])
-    filler[:] = np.nan
-    result = SPSbResult(pred=[filler] * kill_years,
-                        std=[filler] * kill_years,
-                        groundtruth=[filler] * kill_years,
-                        dt=dt
-                        )
-    # list of skipped predictions
-    if print_years: result.dates = [format_date(start_year_no, dt, i, msg='killed') for i in range(kill_years)]
-    # iterate over all other possible predictions, backtesting
-    for year in range(kill_years, yearmax):
-        try:
-            groundtruth = y[year + dt]
-            groundtruth_data_exists = np.any(np.isfinite(groundtruth))
-        except IndexError:
-            groundtruth = filler
-            groundtruth_data_exists = False
-        if skip_no_groundtruth and not groundtruth_data_exists:
-            result.pred.append(filler)
-            result.std.append(filler)
-            result.groundtruth.append(filler)
-            if print_years: result.dates.append(
-                    format_date(start_year_no, dt, year, msg='skipped: no ground truth data'))
-            continue
-        model = SPSb([x[:year] for x in trajectories], y[:year], bw)
-        pred, std = model.predict([x[year] for x in trajectories])
-        result.pred.append(pred)
-        result.std.append(std)
-        result.groundtruth.append(groundtruth)
-        # list of predictions
-        if print_years: result.dates.append(
-                format_date(start_year_no, dt, year, msg='' if groundtruth_data_exists else 'no groundtruth data'))
-    # add the remaining dt+no_pred years to the array so that its size matches that of y
-    times = trajectories[0].shape[0] - yearmax
-    result.pred += [filler] * times
-    result.std += [filler] * times
-    result.groundtruth += [filler] * times
-    if print_years: result.dates += [format_date(start_year_no, dt, i, msg='killed') for i in
-                                     range(yearmax, yearmax + times)]
-    # reshape data
-    result.pred = np.vstack(result.pred)
-    result.std = np.vstack(result.std)
-    result.groundtruth = np.vstack(result.groundtruth)
-    return result
+        raise AssertionError
+    model = SPSb([y.cbd_tr(traj.train) for traj in trajectories],y.cbd_tr(y_values),bw)
+
+    ## Prediction
+    # note that trajectories test data is cut with the BacktestDataTDiff.cbd_te to remove points where we have no groundtruth
+    if model.vector_prediction:
+        prediction, std, vec_spread = model.predict([y[0].cbd_te(t.test).ravel() for t in trajectories])
+        if compute_train: # enable kill_zero_dist so we don't use the point being predicted.
+            # note that we are cutting the training data with cbtd_te not cbtd_tr
+            train_prediction, train_std, train_vec_spread = model.predict([y[0].cbd_te(t.train).ravel() for t in trajectories],kill_zero_dist=True)
+    
+    else: # scalar prediction
+        prediction, std = model.predict([y.cbd_te(t.test).ravel() for t in trajectories])
+        vec_spread = None
+        if compute_train: # enable kill_zero_dist so we don't use the point being predicted.
+            # note that we are cutting the training data with cbtd_te not cbtd_tr
+            train_prediction, train_std = model.predict([y.cbd_te(t.train).ravel() for t in trajectories],kill_zero_dist=True)
+            train_vec_spread = None
+    
+    ## Preparing output
+    if model.vector_prediction:
+        output_shape = (len(y),*y[0].d_test.shape)
+        if compute_train:
+            train_output_shape = (len(y),y[0].d_train.shape[0]-y[0].dt,y[0].d_train.shape[1])
+            train_result = SPSbResult(pred = train_prediction.reshape(train_output_shape), groundtruth = [yaxis.d_train[:train_output_shape] for yaxis in y], std = train_std.reshape(train_output_shape), vec_spread = train_vec_spread.reshape(train_output_shape[1:]))
+        
+        else:
+            train_result = None
+        
+        return SPSbResult(pred = prediction.reshape(output_shape), groundtruth = [yaxis.d_test for yaxis in y], std = std.reshape(output_shape), vec_spread = vec_spread.reshape(y[0].d_test.shape), train = train_result)
+    
+    else:  # scalar prediction
+        if compute_train:
+            train_output_shape = (y.d_train.shape[0]-y.dt,y.d_train.shape[1])
+            train_result = SPSbResult(pred = train_prediction.reshape(train_output_shape), groundtruth = y.d_train[:train_output_shape[0]], std = train_std.reshape(train_output_shape), vec_spread = train_vec_spread)
+        
+        else:
+            train_result = None
+        return SPSbResult(pred = prediction.reshape(y.d_test.shape), groundtruth = y.d_test, std = std.reshape(y.d_test.shape), vec_spread = vec_spread, train = train_result)
 
 
-def optimize_SPSb_bandwidth(trajectories, y, dt, kill_years, error=error_dict['mae'], bw_guess=None, bw_bounds=None,
-                            tol=None):
-    """Helper function for SPSbBandwidthOptimizer, can also be used on its own..
+def velocity_spsb(spsb_result: SPSbResult, y: BacktestDataTDiff, vel_dt_sigma: int = 1):
+    """Computes the prediction of Velocity-SPSb, following
+    
+    Tacchella, Andrea, Dario Mazzilli, and Luciano Pietronero.
+    "A dynamical systems approach to gross domestic product forecasting."
+    Nature Physics 14.8 (2018): 861-865.
 
-    Optimizes SPSb bandwidth along all directions on train data i.e. in-sample.
+    Needs an SPSbResult, and a BacktestDataTDiff containing the quantity to be predicted.
+    By default velocity's sigma is estimated from past velocities at dt=1, but this can be changed with the `vel_dt_sigma` parameter."""
+    velocities_sigma_estimator = BacktestDataTDiff(
+                                    data=y._data,
+                                    split=y._split,
+                                    dt=vel_dt_sigma,
+                                    diff_fcn=y.diff_fcn,
+                                    start_period=y.start_period)
+    velocities_sigma = velocities_sigma_estimator.d_train.std(axis=0)
+    # following eq. 4, Methods section
+    velocities_weights = 1/velocities_sigma**2
+    spsb_weights = 1/spsb_result.std**2 # right one
+    velocity_spsb_prediction = (spsb_result.pred * spsb_weights) + (last_observed_velocity(y) * velocities_weights)
+    # following eq. 5, Methods section
+    velocity_spsb_var = 1/(spsb_weights + velocities_weights)
+    # normalisation of prediction (eq 4)
+    velocity_spsb_prediction = velocity_spsb_prediction * velocity_spsb_var
+    # get std instead of var
+    velocity_spsb_std = velocity_spsb_var**.5
+    return SPSbResult(pred = velocity_spsb_prediction, groundtruth = spsb_result.groundtruth, std = velocity_spsb_std)
+
+def optimize_SPSb_bandwidth(trajectories: [BacktestDataTDiff], y: [BacktestDataTDiff],
+                            periods: int = 3,
+                            error=error_dict['mae'], 
+                            bw_guess=None, 
+                            bw_bounds=None,
+                            tol=1e-6):
+    """Optimizes SPSb bandwidth along all directions on train data i.e. in-sample.
 
     The out-of-sample prediction made by backtest_SPSb() avoids making a prediction on the first `kill_years` years, so you can minimize error with respect to bandwidth on these years without any information from the test set leaking into the (bandwidth) metaparameter choice.
 
     Arguments:
         trajectories: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth.
         y: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth.
-        dt: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth.
-        kill_years: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth. This is used to divide the data in test set and trainig set.
+        periods: use last `periods` intervals training dataset as targets for the optimization prediction (test data will not be used at all)
         error: which cost function to use in order to optimize bandwidth.
         bw_guess: a guess for the optimizer to start the search. Must be iterable with a float for each element in trajectories (ie for each direction). See documentation of scipy.optimize.minimize. If 'auto' will either use the scipy.optimize.minimize()'s best guess or the mean of bw_bounds.
         bw_bounds: boundaries for search of the minimum. Must be iterable with a tuple of floats for each element in trajectories (ie for each direction). See documentation of scipy.optimize.minimize. If 'auto', will compute the distance distribution of tha data along each direction, and set the bounds for the minimum search to the 1st and 95th percentile of this distribution.
@@ -268,45 +436,69 @@ def optimize_SPSb_bandwidth(trajectories, y, dt, kill_years, error=error_dict['m
     Returns:
         r: a vector of optimal bandwidths, one for each element in trajectories.
     """
+    if not periods < trajectories[0].train_len:
+        raise ValueError('`optimize_SPSb_bandwidth()`: Cannot optimize SPSb bandwidth because `periods=3` but test data is only {} periods long.'.format(trajectories[0].train_len))
+
     # this will activate N-dimensional optimization
     if bw_guess is None: bw_guess = [.5] * len(trajectories)
+    if bw_bounds is None:
+        bw_bounds = [(1e12*np.finfo(float).eps,np.finfo(float).max)] * len(trajectories) # limit to positive numbers
 
+    if isinstance(y,list):
+        y_values = [yaxis.d_train[:-periods] for yaxis in y]
+    elif isinstance(y,BacktestDataTDiff):
+        y_values = y.d_train[:-periods]
     def cost_fcn(bw):
-        result = backtest_SPSb(trajectories=trajectories, y=y, dt=dt, bw=bw, kill_years=1, yearmax=kill_years,
-                               skip_no_groundtruth=True)
-        return error(result.pred, result.groundtruth)
+        model = SPSb([traj.train[:-periods] for traj in trajectories],y_values,bw)
+        if model.vector_prediction:
+            # TODO -- error calculation should be reworked for vector prediction.
+            prediction, std, vec_spread = model.predict([t.train[-periods:].ravel() for t in trajectories])
+            return error(prediction, np.array([yaxis.d_train[-periods:].ravel() for yaxis in y]).T)
+        else:
+            prediction, std = model.predict([t.train[-periods:].ravel() for t in trajectories])
+            return error(prediction, y.d_train[-periods:].ravel())
 
     r = minimize(cost_fcn,
                  x0=bw_guess,
                  bounds=bw_bounds,
                  tol=tol,
                  )
+
+    # sometimes bandwidth goes to 0 for tolerance errors. In these cases, retry minimization with lower tolerance (slower, should not go to 0)
+    retries = 0
+    while any (r.x==0.):
+        tol = tol/10.
+        r = minimize(cost_fcn,
+                 x0=bw_guess,
+                 bounds=bw_bounds,
+                 tol=tol,
+                 )
+        retries+=1
+        if retries>100:
+            raise ValueError('`optimize_SPSb_bandwidth()`: at least one optimal bandwidth == 0! Can\'t proceed.')        
+
     return r.x
 
+def last_observed_velocity(y: BacktestDataTDiff):
+    """For each observation, return the last observed velocity in the previous time interval."""
+    d = np.vstack((y.d_train,y.d_test))
+    prediction = d[:-y.dt][-y.d_test_len:]
+    return prediction
 
-def optimize_velocity_SPSb_weight(trajectories, y, delay_y, dt, kill_years, error=error_dict['mae']):
-    """Helper function for SPSb_optimizer, can also be used on its own.
+def autocorrelation_prediction(y:BacktestDataTDiff, ignore_missing_data = False):
+    prediction = last_observed_velocity(y)
+    groundtruth = y.d_test
+    # if we have too little data before start of test set to compute autocorrelation prediction for all:
+    if prediction.shape[0]<y.d_test_len:
+        if ignore_missing_data:
+            groundtruth = groundtruth[-prediction.shape[0]:]
+        else:
+            raise ValueError('Autocorrelation prediction cannot be made for all example in the test set (not enough past data).')
+    return SPSbResult(pred = prediction, groundtruth = groundtruth, std = None)
 
-    Optimizes out-of-sample the weight between SPSb and starting velocity to get the optimal velocity SPSb model.
-
-    Arguments:
-        trajectories: same argument passed to backtest_SPSb() call for which we are optimizing the weight.
-        y: same argument passed to backtest_SPSb() call for which we are optimizing the weight.
-        dt: same argument passed to backtest_SPSb() call for which we are optimizing the weight.
-        kill_years: same argument passed to backtest_SPSb() call for which we are optimizing the weight. This is used to divide the data in test set and trainig set.
-        error: which cost function to use in order to optimize the weight.
-
-    Returns:
-        r: optimal weight for SPSb predictions (ie to obtain velocity SPSb: multiply the prediction by r and the delayed velocity by 1-r, and finally sum).
-    """
-
-    result = backtest_SPSb(trajectories=trajectories, y=y, dt=dt, kill_years=1, yearmax=kill_years,
-                           no_pred=trajectories[0].shape[0] - dt - kill_years)
-
-    def cost_fcn(ratio): return error(ratio * result.pred + (1 - ratio) * delay_y, result.groundtruth)
-
-    r = minimize(cost_fcn, x0=.5, bounds=[0, 1], tol=1e-3)
-    return r.x
+def random_prediction(y:BacktestDataTDiff):
+    prediction = np.random.choice(y.d_train.ravel(), size=y.d_test.shape, replace = True)
+    return SPSbResult(pred = prediction, groundtruth = y.d_test, std = None)
 
 
 def distances_distribution(g, sample=None):
@@ -326,168 +518,12 @@ def distances_distribution(g, sample=None):
     return np.abs(np.triu(np.transpose([g]) - g)[np.triu_indices(len(g), k=1)])
 
 
-class SPSbBandwidthOptimizer:
-    """
-    Optimizes the bandwidth along all directions of an SPSb model. The optimization is done in-sample (ie on train data), so that future information doesn't leak into the training of the model and backtesting is rigorous. See SPSb.optimize_SPSb_bandwidth() for more information.
-
-    Arguments:
-        trajectories: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth.
-        y: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth.
-        dt: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth.
-        kill_years: same argument passed to backtest_SPSb() call for which we are optimizing bandwidth. This is used to divide the data in test set and trainig set.
-        start_year_no: int referencing the starting year of the dataset. It's used to write down strings that describe the timeframes of every column of the model's output.
-
-    Returns:
-        An SPSbBandwidthOptimizer object.
-    """
-
-    def __init__(self, trajectories, y,
-                 dt, start_year_no, kill_years):
-        self.trajectories = trajectories
-        self.y = y
-        self.dt = dt
-        self.start_year_no = start_year_no
-        self.kill_years = kill_years
-        self.is_optimized = False
-        # parameters to be filled:
-        self.bw = None
-        self.SPSb_result = None
-
-    def fit(self, bw_guess='auto', bw_bounds='distances', tol=None, error=error_dict['mae'], save=False):
-        """
-        Optimizes the bandwidth.
-
-        Arguments:
-            error: which cost function to use in order to optimize bandwidth.
-            bw_guess: a guess for the optimizer to start the search. Must be iterable with a float for each element in trajectories (ie for each direction). See documentation of scipy.optimize.minimize. If 'auto' will either use the scipy.optimize.minimize()'s best guess or the mean of bw_bounds.
-            bw_bounds: boundaries for search of the minimum. Must be iterable with a tuple of floats for each element in trajectories (ie for each direction). See documentation of scipy.optimize.minimize. If 'auto', will compute the distance distribution of tha data along each direction, and set the bounds for the minimum search to the 1st and 95th percentile of this distribution.
-            tol: tolerance for the optimizer. See documentation of scipy.optimize.minimize. tol set at None gives you the highest precision.
-            save: whether to save the result and metaparameters in the object.
-
-        Returns:
-            bw: a list of floats containing the bandwidths, one for each direction of the model.
-        """
-        if bw_bounds == 'distances':
-            bw_bounds = [np.percentile(distances_distribution(t.ravel()), [1, 95]) for t in self.trajectories]
-        elif bw_bounds == 'auto':
-            bw_bounds = None
-        if bw_guess == 'auto':
-            if bw_bounds is None:
-                bw_guess = None
-            else:
-                bw_guess = [np.mean(x) for x in bw_bounds]
-        if isinstance(error, str):
-            error = error_dict[error]
-        if save:
-            self.error = error
-            self.bw_guess = bw_guess
-            self.bw_bounds = bw_bounds
-            self.tol = tol
-        self.bw = optimize_SPSb_bandwidth(self.trajectories, self.y, self.dt, self.kill_years, error=self.error,
-                                          bw_guess=bw_guess, bw_bounds=bw_bounds, tol=tol)
-        self.is_optimized = True
-        return self.bw
-
-    def predict(self, skip_no_groundtruth=True):
-        """
-        Computes the results of the model with the optimized bandwidths.
-
-        Arguments:
-            skip_no_groundtruth: whether to skip computing the result of the model on years where the ground truth is missing, to reduce amount of computation if you are just testing.
-
-        Returns:
-            SPSb_result: an SPSbResult object
-        """
-        if not self.is_optimized: raise Exception(
-                'Bandwidth not optimized yet. Call SPSb_bw_optimizer.optimize_bw() before!')
-        # compute with optimal bw, then save results of calculations
-        self.SPSb_result = backtest_SPSb(trajectories=self.trajectories,
-                                         y=self.y,
-                                         bw=self.bw,
-                                         dt=self.dt,
-                                         kill_years=self.kill_years,
-                                         yearmax=None,
-                                         skip_no_groundtruth=skip_no_groundtruth,
-                                         start_year_no=self.start_year_no)
-        # compute error and save
-        return self.SPSb_result
-
-    def fit_predict(self, bw_guess='auto', bw_bounds='distances', tol=None, error=error_dict['mae'], save=False,
-                    skip_no_groundtruth=True):
-        self.fit(bw_guess=bw_guess, bw_bounds=bw_bounds, tol=tol, error=error, save=save)
-        return self.predict(skip_no_groundtruth=skip_no_groundtruth)
-
-
-class VelocitySPSbOptimizer:
-    def __init__(self, bandwidth_optimizer: SPSbBandwidthOptimizer):
-        self.opt = bandwidth_optimizer
-        self.opt.delay_y()
-        self.ratio = None
-
-    def fit(self, error=error_dict['mae']):
-        self.ratio = optimize_velocity_SPSb_weight(self.opt.trajectories, self.opt.y, self.delay_y, self.opt.dt,
-                                                   self.opt.kill_years, error=error)
-
-    def predict(self):
-        self.SPSb_result = SPSbResult(pred = self.ratio * self.opt.SPSb_result.pred + (1 - self.ratio) * self.opt.SPSb_result.delay_y,
-                                      groundtruth= self.opt.SPSb_result.groundtruth,
-                                      std=None,
-                                      dt=self.opt.dt)
-        return self.SPSb_result
-
-    def fit_predict(self, error=error_dict['mae']):
-        self.fit(error)
-        return self.predict()
-
-
-def baselines(model: SPSbResult, n_iter=1000):
-    """Establishes prediction baselines:
-
-    'autocorrelation' consists in predicting with last observed velocity (it is known that GDP growth is autocorrelated),
-    'random' consists in predicting with an observed velocity chosen at random from the distribution of all observed velocities.
-
-    Arguments:
-        model: an SPSbResult object, which contains the SPSb predictions (i.e. after calling the SPSbBandwidthOptimizer.predict() method).
-        n_iter: the amount of iterations to compute the random baseline.
-
-    Returns:
-        result: a nested dict containing the baseline results.
-    """
-
-    result = dict()
-    # establish autocorrelation baseline
-    result['autocorrelation'] = dict()
-    result['autocorrelation']['mae'] = mae_error(model.delay_y, model.groundtruth)
-    result['autocorrelation']['mse'] = mse_error(model.delay_y, model.groundtruth)
-
-    # establish lower random baseline
-    result['random'] = dict()
-    shuffle_pred = model.delay_y.copy()
-    shuffle_groundtruth = model.groundtruth.copy()
-    keep = np.isfinite(shuffle_pred) & np.isfinite(shuffle_groundtruth)
-    shuffle_pred = shuffle_pred[keep]
-    shuffle_groundtruth = shuffle_groundtruth[keep]
-    shuffle_mse, shuffle_mae = [], []
-    for j in range(n_iter):
-        np.random.shuffle(shuffle_pred)
-        shuffle_mae.append(mae_error(shuffle_pred, shuffle_groundtruth))
-        shuffle_mse.append(mse_error(shuffle_pred, shuffle_groundtruth))
-    result['random']['mae'] = np.mean(shuffle_mae)
-    result['random']['mse'] = np.mean(shuffle_mse)
-    result['random']['mae_std'] = np.std(shuffle_mae)
-    result['random']['mse_std'] = np.std(shuffle_mse)
-    return result
-
-
 def model_error(result: SPSbResult, error='mae'):
     """Computes the error of a model.
 
     Arguments:
         model: an SPSbResult object, which contains the SPSb predictions (i.e. after calling the SPSbBandwidthOptimizer.predict() method).
         error: a string which indicates the error function to use. See  SPSb.error_dict.
-
-    Returns:
-        model_error: a float, the error of the model.
     """
     return error_dict[error](result.pred, result.groundtruth)
 
@@ -497,11 +533,7 @@ def model_error_vect(result: SPSbResult, error='abs'):
 
     Arguments:
         result: an SPSbResult object, which contains the SPSb predictions (i.e. after calling the SPSbBandwidthOptimizer.predict() method).
-        error: a string which indicates the error function to use. See  SPSb.error_dict_vect.
-
-    Returns:
-        model_error_vect: a np.ndarray containing the model error elementwise.
-        """
+        error: a string which indicates the error function to use. See  SPSb.error_dict_vect."""
     return error_dict_vect[error](result.pred, result.groundtruth)
 
 
@@ -539,7 +571,7 @@ def stack_error_improvement(result_list, error='mae', std_weigh=False):
         error: a string which indicates the error function to use. See  SPSb.error_dict_vect.
         std_weigh: if False, all models will be weighed equally. If True, each model prediction will have weight inversely proportional to its standard deviation (ie the prediction error).
 
-    Returns:
+    ReturnsL
         stack_error_improvement: Stack Error Improvement
     """
     # find minimum error

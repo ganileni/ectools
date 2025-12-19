@@ -26,3 +26,16 @@ def sort_n(lists, key=None, reverse=False):
         return unzip(sorted(zip(*lists), reverse=reverse))
     else:
         return unzip(sorted(zip(*lists), key=lambda x: key(x[0]), reverse=reverse))
+
+
+def log2cagr_transf(x, years=5):
+    """Takes in log differences, gives CAGR"""
+    return (10 ** (x / years)) - 1
+
+def cagr2log_transf(x, years=5):
+    return years * np.log10(x + 1)
+
+def make_cagr_diff(years):
+    def f(t0,t1):
+        return log2cagr_transf(t1-t0,years=years)
+    return f
