@@ -121,7 +121,7 @@ class NWKR():
         if (isinstance(self.bw, numbers.Number)
                 or (isinstance(self.bw, np.ndarray) and self.bw.size == 1)):
             self.multiple_bw = False
-            if isinstance(bandwidth, np.ndarray):
+            if isinstance(self.bw, np.ndarray):
                 # if it's 1-d numpy array, turn into a float
                 self.bw = float(self.bw[0])
             else:
